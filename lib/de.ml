@@ -778,16 +778,15 @@ module Inf = struct
       ; d.i_pos <- d.i_pos + len
       ; d.t_len <- d.t_len + len in
     let rem = i_rem d in
-    if rem < 0 then k d (* TODO *)
-    else
-      let need = d.t_need - d.t_len in
-      if rem < need then (
-        blit d rem
-        ; refill (t_fill k) d)
-      else (
-        blit d need
-        ; d.t_need <- 0
-        ; k d)
+    let need = d.t_need - d.t_len in
+    if rem < 0 then if need > 0 then err_unexpected_end_of_input d else k d
+    else if rem < need then (
+      blit d rem
+      ; refill (t_fill k) d)
+    else (
+      blit d need
+      ; d.t_need <- 0
+      ; k d)
 
   let reverse_bits bits =
     let t =

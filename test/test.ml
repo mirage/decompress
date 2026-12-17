@@ -112,6 +112,23 @@ let invalid_kind_of_block () =
     "invalid kind of block" (Inf.decode decoder)
     (`Malformed "Invalid kind of block")
 
+(* Inputs that end in the header of a stored block, in the 14 bits that start
+   a dynamic block, and in the code of code lengths that follows them. The
+   first one starts with an empty stored block, whose header is still in the
+   buffer where the decoder gathers those headers. *)
+
+let truncated_header () =
+  Alcotest.test_case "truncated block header" `Quick @@ fun () ->
+  List.iter
+    (fun input ->
+      let o = bigstring_create io_buffer_size in
+      let w = make_window ~bits:15 in
+      let decoder = Inf.decoder (`String input) ~o ~w in
+      Alcotest.(check decode)
+        (Fmt.str "%S" input) (Inf.decode decoder)
+        (`Malformed "Unexpected end of input"))
+    ["\x00\x00\x00\xff\xff\x01"; "\x01"; "\x05"; "\x05\xe0\x01"]
+
 let invalid_code_lengths () =
   Alcotest.test_case "invalid code lengths" `Quick @@ fun () ->
   let o = bigstring_create io_buffer_size in
@@ -2120,6 +2137,7 @@ let () =
          ; invalid_codes (); invalid_lengths (); invalid_distances ()
          ; too_many_length_or_distance_symbols (); invalid_distance_code ()
          ; invalid_distance_too_far_back (); invalid_access ()
+         ; truncated_header ()
          ] )
      ; ( "valids"
        , [
