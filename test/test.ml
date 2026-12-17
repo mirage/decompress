@@ -1107,6 +1107,84 @@ let flat_and_fixed () =
   let res1 = unroll_inflate o decoder in
   Alcotest.(check string) "deadbeefaaaa" "\xde\xad\xbe\xefaaaa" res1
 
+(* The DEFLATE stream of Python's [gzip.compress(b"hello, world\n" * 22,
+   mtime=0)], then its 8-byte trailer. The decoder reads bytes of the trailer
+   ahead, and gives them back at [`End]. *)
+
+let src_rem_after_end () =
+  Alcotest.test_case "src_rem after the end" `Quick @@ fun () ->
+  let input =
+    "\xcb\x48\xcd\xc9\xc9\xd7\x51\x28\xcf\x2f\xca\x49\xe1\xca\x18\xe5\xa0\x72"
+    ^ "\x00\x7f\xea\x59\xb3\x1e\x01\x00\x00" in
+  let o = bigstring_create io_buffer_size in
+  let w = make_window ~bits:15 in
+  let decoder = Inf.decoder (`String input) ~o ~w in
+  Alcotest.(check decode) "end" (Inf.decode decoder) `End
+  ; Alcotest.(check string)
+      "output"
+      (String.concat "" (List.init 22 (fun _ -> "hello, world\n")))
+      (Bstr.sub_string o ~off:0 ~len:(Bstr.length o - Inf.dst_rem decoder))
+  ; Alcotest.(check int) "src_rem" 8 (Inf.src_rem decoder)
+
+(* A final dynamic block with an end-of-block code of 1 bit, literal/length
+   codes of up to 15 bits, and no data. *)
+
+let long_codes =
+  "\x05\xe0\x01\x90\x24\x49\x92\x24\x49\x02"
+  ^ String.make 48 '\000'
+  ^ "\xb1\xa8\x79\x64\xf5\xec\xfd\x03"
+  ^ String.make 71 '\000'
+  ^ "\x20\x02"
+
+(* The input given one byte at a time: the decoder asks for no byte past the
+   end of the stream. *)
+
+let src_rem_byte_per_byte () =
+  Alcotest.test_case "src_rem, byte per byte" `Quick @@ fun () ->
+  let input = long_codes ^ "\x01\x02\x03\x04" in
+  let o = bigstring_create io_buffer_size in
+  let w = make_window ~bits:15 in
+  let decoder = Inf.decoder `Manual ~o ~w in
+  let i = bigstring_create 3 in
+  let rec go pos =
+    match Inf.decode decoder with
+    | `Await ->
+      Bstr.set i 1 input.[pos]
+      ; Inf.src decoder i 1 1
+      ; go (pos + 1)
+    | `End -> pos - Inf.src_rem decoder
+    | `Flush -> Alcotest.fail "Unexpected flush"
+    | `Malformed err -> Alcotest.fail err in
+  Alcotest.(check int) "consumed" (String.length long_codes) (go 0)
+
+(* [Gz.Inf] and [Zl.Inf] read the trailer from [src_rem] at [`End]. *)
+
+let trailer_after_long_codes () =
+  Alcotest.test_case "trailer after long codes" `Quick @@ fun () ->
+  let o = bigstring_create io_buffer_size in
+  let gz =
+    "\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\xff"
+    ^ long_codes
+    ^ String.make 8 '\000' in
+  let rec go d =
+    match Gz.Inf.decode d with
+    | `Await _ -> "await"
+    | `Flush d -> go (Gz.Inf.flush d)
+    | `End _ -> "end"
+    | `Malformed err -> err in
+  Alcotest.(check string) "gzip" "end" (go (Gz.Inf.decoder (`String gz) ~o))
+  ; let zl = "\x78\x9c" ^ long_codes ^ "\x00\x00\x00\x01" in
+    let allocate bits = make_window ~bits in
+    let rec go d =
+      match Zl.Inf.decode d with
+      | `Await _ -> "await"
+      | `Flush d -> go (Zl.Inf.flush d)
+      | `End _ -> "end"
+      | `Malformed err -> err in
+    Alcotest.(check string)
+      "zlib" "end"
+      (go (Zl.Inf.decoder (`String zl) ~o ~allocate))
+
 let load_file ln path =
   let ic = open_in_bin path in
   let rs = Bytes.create ln in
@@ -2127,7 +2205,8 @@ let () =
          ; window_end (); huffman_length_extra (); dynamic_and_fixed ()
          ; fixed_and_dynamic (); dynamic_and_dynamic (); flat_of_string ()
          ; flat_block (); flat (); max_flat (); fixed_and_flat ()
-         ; flat_and_fixed ()
+         ; flat_and_fixed (); src_rem_after_end (); src_rem_byte_per_byte ()
+         ; trailer_after_long_codes ()
          ] )
      ; ( "fuzz"
        , [
