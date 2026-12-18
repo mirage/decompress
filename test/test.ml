@@ -2005,6 +2005,75 @@ let test_gzip_extra () =
         (Some "ubuntu")
   | `Malformed err -> Alcotest.failf "Malformed GZip: %s" err
 
+(* [pieces] given to a decoder with a [`Manual] source: the output, the file
+   name and the comment. *)
+let gunzip_pieces pieces =
+  let o = bigstring_create io_buffer_size in
+  let buf = Buffer.create 16 in
+  let output decoder =
+    let len = bigstring_length o - Gz.Inf.dst_rem decoder in
+    Buffer.add_string buf (Bstr.sub_string o ~off:0 ~len) in
+  let rec go decoder pieces =
+    match Gz.Inf.decode decoder with
+    | `Await decoder -> (
+      match pieces with
+      | [] -> go (Gz.Inf.src decoder bigstring_empty 0 0) []
+      | x :: pieces ->
+        let i = Bstr.string ~off:0 ~len:(String.length x) x in
+        go (Gz.Inf.src decoder i 0 (String.length x)) pieces)
+    | `Flush decoder ->
+      output decoder
+      ; go (Gz.Inf.flush decoder) pieces
+    | `End decoder ->
+      output decoder
+      ; Ok (Buffer.contents buf, Gz.Inf.filename decoder, Gz.Inf.comment decoder)
+    | `Malformed err -> Error err in
+  go (Gz.Inf.decoder `Manual ~o) pieces
+
+let test_gzip_cuts () =
+  Alcotest.test_case "GZip cut anywhere" `Quick @@ fun () ->
+  let check input expected =
+    let check how pieces =
+      Alcotest.(
+        check
+          (result (triple string (option string) (option string)) string)
+          how (Ok expected) (gunzip_pieces pieces)) in
+    let len = String.length input in
+    check "whole" [input]
+    ; for i = 1 to len - 1 do
+        check (Fmt.str "cut at %d" i)
+          [String.sub input 0 i; String.sub input i (len - i)]
+      done
+    ; check "a byte at a time"
+        (List.init len (fun i -> String.make 1 input.[i])) in
+  (* Python's [gzip.compress(b"hello, world\n", mtime=0)] *)
+  let hello =
+    "\x1f\x8b\x08\x00\x00\x00\x00\x00\x02\xff\xcb\x48\xcd\xc9\xc9\xd7\x51\x28"
+    ^ "\xcf\x2f\xca\x49\xe1\x02\x00\x53\x74\x24\xf4\x0d\x00\x00\x00" in
+  (* FEXTRA, whose length 0x0101 reads the same in either byte order, FNAME
+     and FCOMMENT; Python's zlib accepts it *)
+  let fields =
+    "\x1f\x8b\x08\x1c\x00\x00\x00\x00\x00\x03\x01\x01AB\xfd\x00"
+    ^ String.init 253 Char.chr
+    ^ "a.txt\x00comment\x00"
+    ^ String.sub hello 10 (String.length hello - 10) in
+  (* FNAME, FCOMMENT and FHCRC, from our encoder *)
+  let hcrc =
+    let buf = Buffer.create 16 in
+    let q = Queue.create 4096 in
+    let w = Lz77.make_window ~bits:15 in
+    let rec go encoder =
+      match Gz.Def.encode encoder with
+      | `Await _ -> Alcotest.failf "Unexpected `Await signal"
+      | `Flush encoder -> go encoder
+      | `End _ -> Buffer.contents buf in
+    go
+      (Gz.Def.encoder (`String "hello, world\n") (`Buffer buf) ~filename:"a.txt"
+         ~comment:"comment" ~hcrc:true ~mtime:0l Gz.Unix ~q ~w ~level:4) in
+  check hello ("hello, world\n", None, None)
+  ; check fields ("hello, world\n", Some "a.txt", Some "comment")
+  ; check hcrc ("hello, world\n", Some "a.txt", Some "comment")
+
 let test_gzip_huge () =
   Alcotest.test_case "GZip with huge file" `Slow @@ fun () ->
   let zero =
@@ -2194,7 +2263,7 @@ let () =
          ; test_corpus_with_gzip "progc"; test_corpus_with_gzip "progl"
          ; test_corpus_with_gzip "progp"; test_corpus_with_gzip "trans"
          ; test_with_camlzip (); test_gzip_hcrc (); test_invalid_hcrc ()
-         ; test_gzip_extra ()
+         ; test_gzip_extra (); test_gzip_cuts ()
          ] )
      ; ( "gzip with os"
        , [

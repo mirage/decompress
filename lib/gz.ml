@@ -326,7 +326,7 @@ module Inf = struct
 
   let rec t_fill k d =
     let blit d len =
-      blit d.i ~src_off:d.i_pos d.t ~dst_off:d.t_len ~len
+      if len > 0 then blit d.i ~src_off:d.i_pos d.t ~dst_off:d.t_len ~len
       ; {d with i_pos= d.i_pos + len; t_len= d.t_len + len} in
     let rem = i_rem d in
     if rem < 0 then err_unexpected_end_of_input d
@@ -370,11 +370,11 @@ module Inf = struct
         do
           Buffer.add_char buf !chr ; incr i_pos
         done
-        ; if i_rem d > 0 && !chr != '\000' then refill go {d with i_pos= !i_pos}
-          else
+        ; if d.i_len - !i_pos + 1 > 0 then
             k
               (Some (Buffer.contents buf))
-              {d with i_pos= !i_pos + 1 (* + '\000' *)})
+              {d with i_pos= !i_pos + 1 (* + '\000' *)}
+          else refill go {d with i_pos= !i_pos})
       else err_unexpected_end_of_input d in
     go d
 
@@ -420,24 +420,20 @@ module Inf = struct
       ; Buffer.contents res
 
   let fhcrc k d =
-    let rec go d =
-      if i_rem d >= 2 then
-        let hdr = string_of_hdr d in
-        let crc32 = Checkseum.Crc32.default in
-        let crc32 =
-          Checkseum.Crc32.digest_string hdr 0 (String.length hdr) crc32 in
-        let crc16_0 =
-          Int32.(
-            to_int
-              (shift_right_logical
-                 (logand (Optint.to_int32 crc32) 0xFFFF0000l)
-                 16)) in
-        let crc16_1 = unsafe_get_uint16_be d.i d.i_pos in
-        if crc16_0 != crc16_1 then err_invalid_header_crc d
-        else k {d with i_pos= d.i_pos + 2}
-      else if i_rem d = 0 then refill go d
-      else err_unexpected_end_of_input d in
-    if d.flg land 0b10 != 0 then go d else k d
+    let go crc16 d =
+      let hdr = string_of_hdr d in
+      let crc32 = Checkseum.Crc32.default in
+      let crc32 =
+        Checkseum.Crc32.digest_string hdr 0 (String.length hdr) crc32 in
+      let crc16_0 =
+        Int32.(
+          to_int
+            (shift_right_logical
+               (logand (Optint.to_int32 crc32) 0xFFFF0000l)
+               16)) in
+      let crc16_1 = string_unsafe_get_uint16_be crc16 0 in
+      if crc16_0 != crc16_1 then err_invalid_header_crc d else k d in
+    if d.flg land 0b10 != 0 then take_while 2 go d else k d
 
   let fpayload k d =
     let ( >>= ) k f = k f in
@@ -450,15 +446,11 @@ module Inf = struct
     fiber d
 
   let fextra k d =
-    let rec go d =
-      if i_rem d > 0 then
-        let len = unsafe_get_uint16_be d.i d.i_pos in
-        take_while len
-          (fun v d -> k {d with fextra= Some v})
-          {d with i_pos= d.i_pos + 2}
-      else if i_rem d = 0 then refill go d
-      else err_unexpected_end_of_input d in
-    go d
+    take_while 2
+      (fun xlen d ->
+        let len = string_unsafe_get_uint16_be xlen 0 in
+        take_while len (fun v d -> k {d with fextra= Some v}) d)
+      d
 
   let rec header d =
     let k d =
@@ -468,28 +460,24 @@ module Inf = struct
         let window = De.make_window ~bits:15 in
         let state = De.Inf.decoder `Manual ~o ~w:window in
         let dd = Dd {state; window; o} in
-        De.Inf.src state d.i d.i_pos (i_rem d)
+        (* An empty input would signal the end of input. *)
+        if i_rem d > 0 then De.Inf.src state d.i d.i_pos (i_rem d)
         ; decode {d with k= decode; dd} in
 
-      let id = unsafe_get_uint16_be d.i d.i_pos in
+      let id = unsafe_get_uint16_be d.t 0 in
       if id != 0x1f8b then err_invalid_header d
       else
-        let cm = unsafe_get_uint8 d.i (d.i_pos + 2) in
-        let flg = unsafe_get_uint8 d.i (d.i_pos + 3) in
-        let mtime = unsafe_get_uint32_be d.i (d.i_pos + 4) in
-        let xfl = unsafe_get_uint8 d.i (d.i_pos + 8) in
-        let os = unsafe_get_uint8 d.i (d.i_pos + 9) in
+        let cm = unsafe_get_uint8 d.t 2 in
+        let flg = unsafe_get_uint8 d.t 3 in
+        let mtime = unsafe_get_uint32_be d.t 4 in
+        let xfl = unsafe_get_uint8 d.t 8 in
+        let os = unsafe_get_uint8 d.t 9 in
+        let d = {d with cm; flg; mtime; xfl; os; t_len= 0} in
 
-        if flg land 4 != 0 then
-          fextra
-            (fpayload (fhcrc kfinal))
-            {d with cm; flg; mtime; xfl; os; i_pos= d.i_pos + 10}
-        else
-          fpayload (fhcrc kfinal)
-            {d with cm; flg; mtime; xfl; os; i_pos= d.i_pos + 10} in
-    if i_rem d >= 10 then k d
-    else if i_rem d < 0 then err_unexpected_end_of_input d
-    else refill decode d
+        if flg land 4 != 0 then fextra (fpayload (fhcrc kfinal)) d
+        else fpayload (fhcrc kfinal) d in
+    (* The first 10 bytes of the header, in [d.t]. *)
+    t_fill k (t_need 10 d)
 
   and decode d =
     match d.dd with
@@ -573,7 +561,7 @@ module Inf = struct
     ; fextra= None
     ; fname= None
     ; fcomment= None
-    ; t= bigstring_create 8
+    ; t= bigstring_create 10
     ; t_need= 0
     ; t_len= 0
     ; k= decode
@@ -603,7 +591,7 @@ module Inf = struct
     ; fextra= None
     ; fname= None
     ; fcomment= None
-    ; t= bigstring_create 8
+    ; t= bigstring_create 10
     ; t_need= 0
     ; t_len= 0
     ; k= decode
