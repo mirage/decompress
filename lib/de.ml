@@ -936,11 +936,7 @@ module Inf = struct
         let rem = i_rem d in
 
         if rem <= 0 then
-          if rem < 0 (* end of input *) then
-            let v = resolve lit d.hold in
-            let is_end_of_block =
-              v land Lookup.mask == 256 && v lsr 15 <= d.bits && d.last in
-            if is_end_of_block then k d else err_unexpected_end_of_input d
+          if rem < 0 (* end of input *) then err_unexpected_end_of_input d
           else refill (c_peek_bits n k) d (* allocation *)
         else
           let byte = unsafe_get_uint8 d.i d.i_pos in
@@ -948,6 +944,31 @@ module Inf = struct
           ; d.hold <- d.hold lor (byte lsl d.bits)
           ; d.bits <- d.bits + 8
           ; if d.bits >= n && i_rem d >= 0 then k d else c_peek_bits n k d in
+
+    (* [c_peek_code tbl k d] calls [k] with enough bits in [d.hold] to decode
+       a code of [tbl]. In the input buffer, it takes up to [tbl.l] bits, the
+       length of the longest code. At the end of the buffer, it asks for more
+       input only if the bits it has do not hold a complete code (codes are
+       prefix-free), as zlib does. So the decoder reads no byte of a later
+       input past the end of the stream, and at [End_of_inflate], the whole
+       bytes left in [d.hold] are all in the current input buffer. *)
+    let rec c_peek_code tbl k d =
+      if d.bits >= tbl.Lookup.l then k d
+      else
+        let rem = i_rem d in
+
+        if rem <= 0 then
+          let len = resolve tbl d.hold lsr 15 in
+          if len > 0 && len <= d.bits then k d
+          else if rem < 0 (* end of input *) then err_unexpected_end_of_input d
+          else refill (c_peek_code tbl k) d (* allocation *)
+        else
+          let byte = unsafe_get_uint8 d.i d.i_pos in
+          d.i_pos <- d.i_pos + 1
+          ; d.hold <- d.hold lor (byte lsl d.bits)
+          ; d.bits <- d.bits + 8
+          ; if d.bits >= tbl.Lookup.l && i_rem d >= 0 then k d
+            else c_peek_code tbl k d in
 
     match jump with
     | Length ->
@@ -979,17 +1000,7 @@ module Inf = struct
             ; d.s <- Inflate (* allocation *)
             ; K) in
 
-      (* XXX(dinosaure): this is necessary where [EOB] is not necessary the
-         longest code. So we can occur the case where we are at the end of the
-         input and have the [EOB] code, but not enough to have [lit.Lookup.l]
-         bits:
-
-         - previously, we just ask more input
-         - now, we check if [d.hold] is [EOB]: assumption, codes are prefix free
-           AND we reach end of input.
-
-         TODO: optimize this branch! *)
-      c_peek_bits lit.Lookup.l k d
+      c_peek_code lit k d
     | Extra_length ->
       let len = _extra_lbits.(d.l) in
       let k d =
@@ -1015,7 +1026,7 @@ module Inf = struct
         ; d.s <- Inflate
         ; (* allocation *)
           K in
-      c_peek_bits dist.Lookup.l k d
+      c_peek_code dist k d
     | Extra_distance ->
       let len = _extra_dbits.(d.d land 0x1f) in
       let k d =
@@ -1458,10 +1469,11 @@ module Inf = struct
     | End_of_inflate ->
       WInf.tail d.w
 
-      ; if d.bits >= 8 then (
-          d.i_pos <- d.i_pos - 1
-          ; d.bits <- d.bits - 8
-          ; d.hold <- 0 (* XXX(dinosaure): keep? *))
+      ; (* The whole bytes left in [d.hold] follow the stream, in the current
+           input buffer (see [c_peek_code]): they are given back. *)
+        d.i_pos <- d.i_pos - (d.bits lsr 3)
+      ; d.bits <- 0
+      ; d.hold <- 0
       ; End
 
   let rec decode d =
