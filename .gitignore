@@ -13,3 +13,6 @@ zpipe
 c/dpipe
 *.merlin
 *.install
+/in/
+/out/
+/kept/

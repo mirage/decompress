@@ -1,0 +1,55 @@
+name: Fuzz
+
+# AFL on each program of fuzz/afl, from its corpus and from what the runs before
+# found, which GitHub's cache keeps. A run fails if an input crashes the program
+# or makes it hang: the inputs are then in the run's artifacts.
+on:
+  schedule:
+    - cron: "17 3 * * 0"
+  workflow_dispatch:
+    inputs:
+      minutes:
+        description: "Minutes for each program"
+        default: "60"
+
+jobs:
+  fuzz:
+    strategy:
+      fail-fast: false
+      matrix:
+        target: [inflate, container, deflate, lzo]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      # A compiler that instruments the code for AFL.
+      - uses: ocaml/setup-ocaml@v3
+        with:
+          ocaml-compiler: ocaml-variants.5.4.0+options,ocaml-option-afl
+      - run: sudo apt-get install -y afl++
+      - run: |
+          opam install --deps-only -t ./decompress.opam
+          opam install afl-persistent
+          opam exec -- dune build fuzz/afl/afl_${{ matrix.target }}.exe
+          # Without afl-persistent, the program builds, but is far slower.
+          grep -q '##SIG_AFL_PERSISTENT##' _build/default/fuzz/afl/afl_${{ matrix.target }}.exe
+      # A key is never written twice: a run restores the last one that starts
+      # the same way, and saves its own.
+      - uses: actions/cache/restore@v4
+        with:
+          path: kept
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: fuzz-${{ matrix.target }}-
+      - run: fuzz/afl/afl.sh ${{ matrix.target }} $((${{ inputs.minutes || '60' }} * 60)) kept
+      - if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: kept
+          key: fuzz-${{ matrix.target }}-${{ github.run_id }}-${{ github.run_attempt }}
+      # AFL's file names hold colons, which artifacts do not allow.
+      - if: failure()
+        run: tar czf crashes.tar.gz $(ls -d kept out/default/crashes out/default/hangs 2> /dev/null)
+      - if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: crashes-${{ matrix.target }}
+          path: crashes.tar.gz
