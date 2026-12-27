@@ -1,0 +1,30 @@
+; Harnesses for AFL: see README.md. The tests replay their corpus, and do
+; not need AFL.
+
+(library
+ (name afl_input)
+ (modules afl_input persistent)
+ (libraries
+  unix
+  (select
+   persistent.ml
+   from
+   (afl-persistent -> persistent.afl.ml)
+   (-> persistent.once.ml))))
+
+(executables
+ (names afl_inflate afl_container afl_deflate afl_lzo)
+ (modules reference afl_inflate afl_container afl_deflate afl_lzo)
+ (libraries afl_input bstr camlzip checkseum.c de gz zl lzo minilzo))
+
+(rule
+ (alias runtest)
+ (package decompress)
+ (deps
+  (source_tree corpus))
+ (action
+  (progn
+   (run %{exe:afl_inflate.exe} corpus/inflate)
+   (run %{exe:afl_container.exe} corpus/container)
+   (run %{exe:afl_deflate.exe} corpus/deflate)
+   (run %{exe:afl_lzo.exe} corpus/lzo))))
